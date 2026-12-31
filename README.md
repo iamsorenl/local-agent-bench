@@ -143,6 +143,9 @@ question: can a local model run an internal-docs helpdesk for a team whose docum
 leave the building? It has 8 tasks, two models and one command, plus how to copy it for your
 own docs.
 
+[`examples/rag`](examples/rag) asks a narrower one: should a local model search the docs with a
+tool, or should you paste them into the prompt, and what does Ollama's default context cost?
+
 ## How the agent works
 
 - `tools/server.py` is an MCP server. Each `@mcp.tool()` function is a tool.

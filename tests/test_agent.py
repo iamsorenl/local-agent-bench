@@ -54,3 +54,17 @@ def test_loop_guard_blocks_repeat_call(tmp_path):
     first, second = tool_results(tmp_path)
     assert first == "2"
     assert "already made this exact call" in second
+
+
+class Recording(Scripted):
+    seen: list = []
+
+    def _generate(self, messages, stop=None, run_manager=None, **kw):
+        self.seen.append(messages)
+        return super()._generate(messages, stop, run_manager, **kw)
+
+
+def test_build_agent_takes_system_prompt():
+    model = Recording(replies=[AIMessage("hi")], seen=[])
+    run.build_agent(model, [], system="X").invoke({"messages": [("user", "q")]})
+    assert model.seen[0][0].type == "system" and model.seen[0][0].text == "X"
