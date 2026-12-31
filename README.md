@@ -14,6 +14,8 @@ Everything here is free to run. There are no API keys and no paid services.
 
 - Write-up: [Which local Ollama models can drive a tool-using agent?](https://larsensoren.com/writing/local-agent-bench/)
 - Raw runs: [Hugging Face dataset](https://huggingface.co/datasets/iamsorenl/local-agent-bench) (all 450 runs and the 15 tasks)
+- Second benchmark: [search the docs or paste them in?](examples/rag) On a small doc set (about 12,000
+  tokens), cutting the context to 4K dropped every model from at least 42 of 45 to 18 or fewer.
 
 ## Results
 
