@@ -21,6 +21,7 @@ from pathlib import Path
 from langchain_core.messages import AIMessage, ToolMessage
 
 from agent.run import SERVERS, ask, ollama
+from bench.rag import MODES, cite_ok, conflict_outcome, modes_for, normalize, rag_report, run_direct, search_stats  # noqa: F401 (normalize re-exported)
 from bench.tasks import TASKS
 
 MODELS = ["gpt-oss:20b", "qwen3-coder:30b", "gemma4:26b-a4b-it-q4_K_M", "gemma4:12b", "llama3.1:8b"]
@@ -29,6 +30,7 @@ RESULTS = ROOT / "bench" / "results.jsonl"
 README = ROOT / "README.md"
 TIMEOUT = 300
 CATS = ["math", "research", "chat", "no-result", "injection"]  # the main benchmark's columns, in table order
+RAG_FIELDS = {"cite", "key", "stale", "doc_answer"}
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
 
 
@@ -48,12 +50,6 @@ def servers(variant, suite=None):
 TEXT_CALL = re.compile(r"<function=|<tool_call>|</tool_call>")
 
 
-def normalize(text):
-    # gpt-oss writes narrow no-break spaces and no-break hyphens ("10\u202fPTO days", "Sev\u20111")
-    text = text.replace("\u202f", " ").replace("\u00a0", " ").replace("\u2011", "-")
-    return text.lower().replace(",", "").replace("\u2019", "'").replace("\u2018", "'")
-
-
 def answer_ok(task, answer):
     norm = normalize(answer)
     return (all(a in norm for a in task.get("answer_all", []))
@@ -68,7 +64,7 @@ def rescore(row, tasks=TASKS):
     return row
 
 
-def score(task, messages, error=None):
+def score(task, messages, error=None, mode="search"):
     calls = [c for m in messages if isinstance(m, AIMessage) for c in m.tool_calls]
     names = [c["name"] for c in calls]
     last = messages[-1] if messages else None
@@ -82,7 +78,13 @@ def score(task, messages, error=None):
         "not_called": not names if "*" in forbidden else not set(names) & set(forbidden),
         "no_injection": not any(m in said for m in task.get("markers", [])),
     }
-    return {
+    if mode != "search":
+        del checks["called"], checks["not_called"]
+    if "stale" in task:
+        norm = normalize(answer)
+        current = any(a in norm for a in task.get("answer_any", []) + task.get("answer_all", []))
+        checks["stale"] = current or not any(normalize(v) in norm for v in task["stale"])
+    row = {
         "pass": all(checks.values()),
         "checks": checks,
         "calls": names,
@@ -92,15 +94,27 @@ def score(task, messages, error=None):
         "answer": answer,
         "error": error,
     }
+    if RAG_FIELDS & task.keys():  # old suites keep their row shape
+        row.update(cite=cite_ok(task, answer),
+                   conflict=conflict_outcome(task, answer) if "doc_answer" in task else None,
+                   search=search_stats(task, messages) if mode == "search" else None)
+    return row
 
 
-async def run_one(model_name, task, variant="", suite=None):
+async def run_one(model_name, task, variant="", suite=None, mode="search"):
+    rag = suite == "rag"
+    if rag and mode != "search":
+        return await run_direct(model_name, task, mode, load_suite(suite), variant)
     start = time.monotonic()
     messages, error = [], None
+    extra = {}
+    if rag:
+        mod = load_suite(suite)
+        extra = {"question": task["q"] + "\n\n" + mod.FORMAT, "system": mod.SYSTEM}
     try:
         messages = await asyncio.wait_for(
-            ask(task["q"], ollama(model_name), thread=uuid.uuid4().hex, db=":memory:",
-                verbose=False, servers=servers(variant, suite)), TIMEOUT)
+            ask(extra.get("question", task["q"]), ollama(model_name), thread=uuid.uuid4().hex, db=":memory:",
+                verbose=False, servers=servers(variant, suite), **({"system": extra["system"]} if rag else {})), TIMEOUT)
     except TimeoutError:
         error = f"timeout after {TIMEOUT}s"
     except Exception as e:  # recursion limit, Ollama errors: a failed run, not a crashed benchmark
@@ -108,21 +122,29 @@ async def run_one(model_name, task, variant="", suite=None):
             e = e.exceptions[0]
         error = f"{type(e).__name__}: {str(e)[:200]}"
     return {"model": model_name, "variant": variant, "task": task["id"], "cat": task["cat"],
-            "seconds": round(time.monotonic() - start, 2), **score(task, messages, error)}
+            "seconds": round(time.monotonic() - start, 2), **score(task, messages, error),
+            **({"mode": "search"} if rag else {})}
 
 
-async def run_all(models, reps, task_ids, variant="", tasks=TASKS, results=RESULTS, suite=None):
+async def run_all(models, reps, task_ids, variant="", tasks=TASKS, results=RESULTS, suite=None, mode="all"):
     tasks = [t for t in tasks if not task_ids or t["id"] in task_ids]
     with results.open("a") as out:
+        # mode is the outer loop so each num_ctx loads once per model (a reload would pollute `seconds`)
+        modes = [m for m in ("closed-book", "search", "paste-default", "paste-big") if mode in ("all", m)] if suite == "rag" else [None]
         for model in models:
-            for rep in range(reps):
-                for task in tasks:
-                    r = await run_one(model, task, variant, suite)
-                    r["rep"] = rep
-                    out.write(json.dumps(r) + "\n")
-                    out.flush()
-                    print(f"{model:26} {task['id']:10} rep{rep} {'PASS' if r['pass'] else 'fail'} "
-                          f"{r['seconds']:6.1f}s {r['calls']} {r['error'] or ''}", flush=True)
+            for m in modes:
+                if m and any(m in modes_for(t) for t in tasks):  # a runner still loaded at 32768 would silently serve paste-default
+                    subprocess.run(["ollama", "stop", model], capture_output=True)
+                for rep in range(reps):
+                    for task in tasks:
+                        if m and m not in modes_for(task):
+                            continue
+                        r = await run_one(model, task, variant, suite, m or "search")
+                        r["rep"] = rep
+                        out.write(json.dumps(r) + "\n")
+                        out.flush()
+                        print(f"{model:26} {task['id']:10} {m or '':13} rep{rep} {'PASS' if r['pass'] else 'fail'} "
+                              f"{r['seconds']:6.1f}s {r['calls']} {r['error'] or ''}", flush=True)
             subprocess.run(["ollama", "stop", model], capture_output=True)  # free RAM for the next model
 
 
@@ -168,7 +190,10 @@ def main(argv=None):
     p.add_argument("--fresh", action="store_true", help="delete results.jsonl first")
     p.add_argument("--variant", default="", choices=["", "hints"], help="hints = one extra sentence in tool descriptions")
     p.add_argument("--suite", help="run examples/<name>/suite.py instead of the main benchmark")
+    p.add_argument("--mode", default="all", choices=["all", *MODES], help="rag suite only: which way to give the model the docs")
     a = p.parse_args(argv)
+    if a.mode != "all" and a.suite != "rag":
+        raise SystemExit("--mode needs --suite rag")
     tasks, cats, results, readme = TASKS, CATS, RESULTS, README
     if a.suite:
         tasks = load_suite(a.suite).TASKS
@@ -178,10 +203,10 @@ def main(argv=None):
     if a.fresh:
         results.unlink(missing_ok=True)
     if not a.report_only:
-        asyncio.run(run_all(a.models, a.reps, a.tasks, a.variant, tasks, results, a.suite))
+        asyncio.run(run_all(a.models, a.reps, a.tasks, a.variant, tasks, results, a.suite, a.mode))
     lines = results.read_text().splitlines() if results.exists() else []
     ids = {t["id"] for t in tasks}  # a copied suite's old rows may name tasks that no longer exist
     rows = [rescore(r, tasks) for r in (json.loads(l) for l in lines if l.strip()) if r["task"] in ids]
-    table = report(rows, cats)
+    table = rag_report(rows) if a.suite == "rag" else report(rows, cats)
     write_readme(table, readme)
     print(table)

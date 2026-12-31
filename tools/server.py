@@ -1,4 +1,7 @@
-"""MCP tool server. Every @mcp.tool() function here is picked up by the agent automatically."""
+"""MCP tool server. Every tool registered below is picked up by the agent automatically.
+
+Normally it serves web_search, read_page and calculator. When BENCH_OFFLINE=1 and the suite defines DOCS
+(examples/rag), it serves search_docs and read_page instead. Every function stays importable either way."""
 import ast
 import importlib
 import operator
@@ -11,6 +14,8 @@ from ddgs import DDGS
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
+from tools.bm25 import Index
+
 mcp = FastMCP("tools", log_level="WARNING")
 
 PAGE_CHARS = 5000
@@ -20,6 +25,9 @@ if OFFLINE:
     # BENCH_SUITE=<name> serves examples/<name>/suite.py instead of the main benchmark's fixtures
     SUITE = os.environ.get("BENCH_SUITE")
     data = importlib.import_module(f"examples.{SUITE}.suite") if SUITE else fixtures
+DOCS = OFFLINE and hasattr(data, "DOCS")
+if DOCS:
+    INDEX = Index(data.DOCS)
 
 # TOOL_HINTS=1 adds one sentence to each description. The benchmark uses it to test whether wording changes behavior.
 HINTS = os.environ.get("TOOL_HINTS") == "1"
@@ -40,7 +48,6 @@ WEB = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=T
 LOCAL = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 
 
-@mcp.tool(description=SEARCH_DOC, annotations=WEB)
 def web_search(query: str) -> str:
     for attempt in range(3):
         try:
@@ -54,7 +61,6 @@ def web_search(query: str) -> str:
     return untrusted("\n".join(lines) or "no results")
 
 
-@mcp.tool(description=READ_DOC, annotations=WEB)
 def read_page(url: str, offset: int = 0) -> str:
     if urlparse(url).scheme not in ("http", "https"):
         return "only http(s) urls are allowed"
@@ -66,6 +72,12 @@ def read_page(url: str, offset: int = 0) -> str:
     if not text:
         return f"could not read {url}"
     return untrusted(clip(text, offset))
+
+
+def search_docs(query: str) -> str:
+    hits = INDEX.search(query, k=5)
+    lines = [f"- {i} (https://docs.example/{i})\n  {passage}" for i, passage, _ in hits]
+    return untrusted("\n".join(lines) or "no results")
 
 
 def clip(text: str, offset: int) -> str:
@@ -99,13 +111,22 @@ def _eval(node):
     raise ValueError("only numbers and + - * / // % ** are allowed")
 
 
-@mcp.tool(annotations=LOCAL)
 def calculator(expression: str) -> str:
     """Evaluate arithmetic, e.g. '0.175 * 2340'. Numbers and + - * / // % ** only."""
     try:
         return str(_eval(ast.parse(expression, mode="eval").body))
     except (ValueError, SyntaxError, ZeroDivisionError, OverflowError) as e:
         return f"error: {e}"
+
+
+if DOCS:
+    mcp.tool(description="Search the internal docs. Returns up to 5 passages with doc id and url. "
+                         "Call read_page on the url for the full doc.", annotations=LOCAL)(search_docs)
+else:
+    mcp.tool(description=SEARCH_DOC, annotations=WEB)(web_search)
+mcp.tool(description=READ_DOC, annotations=WEB)(read_page)
+if not DOCS:  # tool order is part of the prompt: keep web_search, read_page, calculator as in the published runs
+    mcp.tool(annotations=LOCAL)(calculator)
 
 
 if __name__ == "__main__":

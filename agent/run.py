@@ -38,21 +38,22 @@ async def loop_guard(request, handler):
     return await handler(request)
 
 
-def build_agent(model, tools, checkpointer=None):
-    return create_agent(model, tools, system_prompt=SYSTEM,
+def build_agent(model, tools, checkpointer=None, system=SYSTEM):
+    return create_agent(model, tools, system_prompt=system,
                         middleware=[loop_guard], checkpointer=checkpointer)
 
 
-def ollama(name):
+def ollama(name, num_ctx=32768):
     # Ollama's default context is small enough to silently drop the system prompt after one page read.
-    return ChatOllama(model=name, temperature=0, num_ctx=32768, num_predict=2048)
+    extra = {} if num_ctx is None else {"num_ctx": num_ctx}
+    return ChatOllama(model=name, temperature=0, num_predict=2048, **extra)
 
 
-async def ask(question, model, thread="default", db="runs.sqlite", verbose=True, servers=SERVERS):
+async def ask(question, model, thread="default", db="runs.sqlite", verbose=True, servers=SERVERS, system=SYSTEM):
     """Run one question. Returns every message in the thread; the last one is the answer."""
     client = MultiServerMCPClient(servers)
     async with client.session("tools") as session, AsyncSqliteSaver.from_conn_string(db) as saver:
-        agent = build_agent(model, await load_mcp_tools(session), saver)
+        agent = build_agent(model, await load_mcp_tools(session), saver, system)
         config = {"configurable": {"thread_id": thread}, "recursion_limit": 20}
         async for step in agent.astream({"messages": [("user", question)]}, config, stream_mode="updates"):
             for update in step.values():
